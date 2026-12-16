@@ -1,24 +1,27 @@
 # OrderFlow — Distributed Order Management Platform
 
-An event-driven order management platform built with Java 21, Spring Boot, PostgreSQL and Apache Kafka.
+An event-driven distributed order management platform built with Java 21, Spring Boot, PostgreSQL and Apache Kafka.
 
-The first implementation milestone delivers:
-- Product catalog REST API.
-- Order intake with customer-scoped idempotency.
-- Transactional outbox for order-created events.
-- Kafka-driven inventory reservation.
-- Atomic stock reservation, reservation ledger and consumer inbox deduplication.
-- Order status updates from inventory outcomes.
+## Implemented services
 
-Payment, shipping, authentication, API gateway, frontend and production deployment integrations are future milestones—not yet implemented.
+- **Product Service** — product catalog API.
+- **Order Service** — order intake, idempotency, lifecycle and transactional outbox.
+- **Inventory Service** — atomic stock reservation, reservation ledger and inbox deduplication.
+- **Payment Service** — idempotent payment authorization, provider adapter boundary and transactional outbox.
+- **Common Events** — versionable cross-service event contracts.
 
-## Architecture
+Each service owns a separate PostgreSQL database. Kafka coordinates asynchronous service communication.
 
-- product-service: product catalog and pricing.
-- order-service: order intake, lifecycle state and outbox publisher.
-- inventory-service: stock management and Kafka-driven reservations.
-- common-events: shared event contracts.
-- Each service owns a separate PostgreSQL database.
+## Business flow
+
+1. Client submits an order; Order Service commits the order and outbox event atomically.
+2. Order Service publishes `order.created`.
+3. Inventory Service reserves all order lines in one local transaction and publishes `inventory.reserved` or `inventory.rejected`.
+4. Once inventory is reserved, the client submits a payment authorization request to Payment Service.
+5. Payment Service authorizes through its configured provider adapter and commits the payment plus an outbox event.
+6. Order Service consumes `payment.authorized` or `payment.declined` and moves the order to `PAID` or `PAYMENT_FAILED`.
+
+This milestone deliberately keeps payment initiation explicit: product price snapshots and trusted server-side order totals are a separate next step. The payment API amount must not be treated as a trusted production checkout amount.
 
 ## Requirements
 
@@ -32,7 +35,7 @@ Payment, shipping, authentication, API gateway, frontend and production deployme
 docker compose up -d
 ~~~
 
-The Compose stack starts PostgreSQL (three service databases), Kafka in single-node KRaft mode and Redis. Redis is reserved for a later cart/cache milestone.
+The Compose stack starts PostgreSQL, Kafka in single-node KRaft mode and Redis. PostgreSQL initialization creates separate product, inventory, order and payment databases.
 
 ## Build all modules
 
@@ -42,54 +45,37 @@ mvn --batch-mode clean install
 
 ## Run services
 
-After the root install succeeds, start each service in a separate terminal:
+After the root build succeeds, start each service in a separate terminal:
 
 ~~~bash
 mvn -pl services/product-service spring-boot:run
 mvn -pl services/inventory-service spring-boot:run
 mvn -pl services/order-service spring-boot:run
+mvn -pl services/payment-service spring-boot:run
 ~~~
 
-Default ports: Product 8081, Inventory 8082, Order 8083.
+Default ports: Product 8081, Inventory 8082, Order 8083, Payment 8084.
 
-## Try the order flow
+## Authorize a payment
 
-1. Create a product:
+After the order reaches `INVENTORY_RESERVED`, submit:
 
 ~~~bash
-curl -X POST http://localhost:8081/api/v1/products \
+curl -X POST http://localhost:8084/api/v1/payments \
   -H 'Content-Type: application/json' \
-  -d '{"sku":"SKU-001","name":"Mechanical Keyboard","description":"Hot-swappable keyboard","price":89.99,"currency":"USD"}'
+  -H 'Idempotency-Key: demo-payment-001' \
+  -d '{"orderId":"ORDER_UUID","amount":179.98,"currency":"USD"}'
 ~~~
 
-2. Use the returned product UUID to add stock:
+The local mock provider approves positive USD/INR amounts and emits `payment.authorized`. Unsupported currencies are declined. The event is published from the payment outbox and consumed by Order Service.
 
-~~~bash
-curl -X PUT http://localhost:8082/api/v1/inventory/PRODUCT_UUID/stock \
-  -H 'Content-Type: application/json' \
-  -d '{"quantity":25}'
-~~~
+## Reliability and security boundaries
 
-3. Place an order:
-
-~~~bash
-curl -X POST http://localhost:8083/api/v1/orders \
-  -H 'Content-Type: application/json' \
-  -H 'Idempotency-Key: demo-order-001' \
-  -d '{"customerId":"11111111-1111-1111-1111-111111111111","items":[{"productId":"PRODUCT_UUID","quantity":2}]}'
-~~~
-
-The API returns 202 Accepted. The outbox publisher emits order.created; Inventory consumes it and publishes inventory.reserved or inventory.rejected; Order updates its local status. Query GET /api/v1/orders/{orderId} to observe the outcome.
-
-## Configuration
-
-Local defaults are defined in each service's application.yml. See .env.example. Never commit real credentials or provider tokens.
-
-## Reliability notes and current limitations
-
-- Order state and its outbox record are committed in one local transaction.
-- Inventory updates use a conditional atomic SQL update; all lines are handled in one local transaction.
-- Inventory records event IDs in an inbox to handle duplicate delivery.
-- The outbox publisher is a simple polling implementation. Multi-replica leasing, retry backoff, DLQ handling and operational alerting are future hardening tasks.
-- Database schema is currently created/updated by Hibernate for local development; versioned Flyway migrations are a next milestone.
-- Authentication, payment-provider integration, shipping, API gateway, distributed tracing, security hardening and end-to-end tests remain future milestones.
+- Order and Payment each persist their outgoing event in the same database transaction as their aggregate update.
+- Inventory uses a conditional atomic stock update and records consumed event IDs.
+- Outbox publishers provide at-least-once delivery; consumers must remain idempotent.
+- The included payment gateway is a deterministic local simulator, not a real payment integration.
+- No card number, CVV or raw payment credentials are accepted or stored.
+- The payment endpoint currently accepts an amount from its caller. Production checkout must derive price and currency from trusted product/order snapshots on the server.
+- Payment initiation is explicit rather than an automated Saga step; compensation/refund and inventory release on payment decline are not implemented yet.
+- Multi-replica outbox leasing, retry backoff, DLQ handling, Flyway migrations, authentication, API gateway, distributed tracing, deployment hardening and full end-to-end tests remain future work.
